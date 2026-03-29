@@ -1,0 +1,283 @@
+import { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { getLeads, getFollowUpStatus, getActiveEvent, startEvent, endEvent, getLeadFollowUp, completeFollowUp, getPendingSyncCount, getEventLeadCount, getFollowUpMomentum, getFollowUps, seedDemoDataIfNeeded } from '@/lib/supabase-store';
+import { Lead, FollowUp } from '@/types/lead';
+import { ScoreBadge } from '@/components/ScoreBadge';
+import { OnboardingWizard, useNeedsOnboarding, markOnboardingComplete } from '@/components/OnboardingWizard';
+import { CompanionGreeting } from '@/components/CompanionGreeting';
+import { SmartInsightCard } from '@/components/SmartInsightCard';
+import { motion } from 'framer-motion';
+import { AlertTriangle, Clock, Plus, Zap, RefreshCw, Check, FileText } from 'lucide-react';
+import { toast } from '@/hooks/use-toast';
+
+export default function Home() {
+  const navigate = useNavigate();
+  const needsOnboarding = useNeedsOnboarding();
+  const [showOnboarding, setShowOnboarding] = useState(false);
+
+  useEffect(() => {
+    if (needsOnboarding) setShowOnboarding(true);
+  }, [needsOnboarding]);
+
+  if (showOnboarding) {
+    return <OnboardingWizard onComplete={() => { markOnboardingComplete(); setShowOnboarding(false); }} />;
+  }
+
+  return <HomeContent />;
+}
+
+function HomeContent() {
+  const navigate = useNavigate();
+  const [leads, setLeads] = useState<Lead[]>([]);
+  const [followUps, setFollowUps] = useState<FollowUp[]>([]);
+  const [eventInput, setEventInput] = useState('');
+  const [showEventPrompt, setShowEventPrompt] = useState(false);
+  const [activeEvent, setActiveEvent] = useState<any>(undefined);
+  const [eventLeadCount, setEventLeadCount] = useState(0);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [momentum, setMomentum] = useState({ followedUp: 0, total: 0 });
+  const [loading, setLoading] = useState(true);
+
+  const loadData = async () => {
+    await seedDemoDataIfNeeded();
+    const [l, fu, ev, psc, mom] = await Promise.all([
+      getLeads(), getFollowUps(), getActiveEvent(), getPendingSyncCount(), getFollowUpMomentum()
+    ]);
+    setLeads(l);
+    setFollowUps(fu);
+    setActiveEvent(ev);
+    setPendingSyncCount(psc);
+    setMomentum(mom);
+    if (ev) {
+      const elc = await getEventLeadCount(ev.eventName);
+      setEventLeadCount(elc);
+    }
+    setLoading(false);
+  };
+
+  useEffect(() => { loadData(); }, []);
+
+  const getLeadFuStatus = (leadId: string) => {
+    const fu = followUps.find(f => f.leadId === leadId && !f.completedAt);
+    return getFollowUpStatus(fu);
+  };
+
+  const now = new Date();
+  const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+
+  const overdueLeads = leads.filter(l => getLeadFuStatus(l.id).urgency === 'overdue');
+  const todayLeads = leads.filter(l => getLeadFuStatus(l.id).urgency === 'today');
+  const newThisWeek = leads.filter(l => new Date(l.createdAt) >= weekAgo);
+
+  const focusLeads = [
+    ...overdueLeads,
+    ...todayLeads,
+    ...leads.filter(l => l.scoreLevel === 'High' && getLeadFuStatus(l.id).urgency === 'none' && !overdueLeads.includes(l) && !todayLeads.includes(l)),
+  ].slice(0, 5);
+
+  const handleStartEvent = async () => {
+    if (!eventInput.trim()) return;
+    await startEvent(eventInput.trim());
+    setShowEventPrompt(false);
+    setEventInput('');
+    toast({ title: `Event Mode: ${eventInput.trim()}`, description: 'All new leads will be tagged automatically' });
+    navigate('/capture');
+  };
+
+  const handleEndEvent = async () => {
+    if (!activeEvent) return;
+    await endEvent(activeEvent.id);
+    toast({ title: 'Event ended', description: `${activeEvent.eventName} session complete` });
+    navigate(`/event-summary/${encodeURIComponent(activeEvent.eventName)}`);
+  };
+
+  const handleMarkDone = async (lead: Lead) => {
+    const fu = followUps.find(f => f.leadId === lead.id && !f.completedAt);
+    if (fu) {
+      await completeFollowUp(fu.id, 'Marked done from digest');
+    }
+    await loadData();
+    toast({ title: `✓ ${lead.name} followed up` });
+  };
+
+  if (loading) return <div className="flex items-center justify-center h-64 text-muted-foreground">Loading…</div>;
+
+  return (
+    <div className="max-w-[480px] mx-auto px-4 pt-6">
+      <h1 className="text-2xl font-bold tracking-tight-heading text-foreground mb-1">FieldNote</h1>
+      <p className="text-[13px] text-muted-foreground mb-5">Turn every conversation into followed-up pipeline.</p>
+
+      <CompanionGreeting />
+      <SmartInsightCard leads={leads} followUps={followUps} />
+
+      {/* Post-event debrief prompt */}
+      {!activeEvent && leads.length > 0 && (() => {
+        const recentEvents = leads.filter(l => {
+          if (!l.eventName) return false;
+          const daysSince = (new Date().getTime() - new Date(l.createdAt).getTime()) / (1000 * 60 * 60 * 24);
+          return daysSince < 3;
+        });
+        const eventNames = [...new Set(recentEvents.map(l => l.eventName!))];
+        if (eventNames.length === 0) return null;
+        const topEvent = eventNames[0];
+        const eventLeadCount = recentEvents.filter(l => l.eventName === topEvent).length;
+        return (
+          <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
+            className="fn-card flex items-center justify-between gap-3 mb-4 cursor-pointer hover:border-[hsl(0_0%_24%)] transition-colors"
+            style={{ borderLeft: '2px solid hsl(270 60% 50% / 0.4)', boxShadow: '0 0 16px hsl(270 60% 50% / 0.06)' }}
+            onClick={() => navigate(`/event-debrief/${encodeURIComponent(topEvent)}`)}>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <FileText className="w-4 h-4 text-muted-foreground shrink-0" />
+              <div className="min-w-0">
+                <p className="text-[13px] font-semibold text-foreground truncate">Debrief: {topEvent}</p>
+                <p className="text-[11px] text-muted-foreground">{eventLeadCount} leads ready to review & follow up</p>
+              </div>
+            </div>
+            <span className="text-[11px] text-muted-foreground shrink-0">Review →</span>
+          </motion.div>
+        );
+      })()}
+
+      {activeEvent && (
+        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
+          className="fn-card flex items-center justify-between gap-3 mb-4"
+          style={{ borderLeft: '3px solid hsl(142 70% 45% / 0.5)', boxShadow: '0 0 16px hsl(142 70% 45% / 0.08), inset 0 0 12px hsl(142 70% 45% / 0.03)' }}>
+          <div className="flex items-center gap-2 min-w-0">
+            <Zap className="w-4 h-4 text-foreground shrink-0" />
+            <span className="text-sm font-semibold text-foreground truncate">{activeEvent.eventName}</span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="text-[13px] text-muted-foreground">{eventLeadCount} leads</span>
+            <button onClick={handleEndEvent} className="fn-btn-ghost text-xs px-2.5 py-1.5">End event</button>
+          </div>
+        </motion.div>
+      )}
+
+      <div className="grid grid-cols-4 gap-2 mb-4">
+        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="fn-card text-center">
+          <p className="text-[28px] font-semibold text-foreground">{todayLeads.length}</p>
+          <p className="text-[10px] text-muted-foreground uppercase tracking-wide-label mt-0.5">Follow up</p>
+        </motion.div>
+        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.05 }}
+          className="fn-card text-center"
+          style={overdueLeads.length > 0 ? { borderColor: 'hsl(0 100% 63% / 0.4)', boxShadow: '0 0 12px hsl(0 100% 63% / 0.08)' } : {}}>
+          <p className="text-[28px] font-semibold" style={{ color: overdueLeads.length > 0 ? 'hsl(0 100% 63%)' : 'hsl(0 0% 96%)' }}>{overdueLeads.length}</p>
+          <p className="text-[10px] text-muted-foreground uppercase tracking-wide-label mt-0.5">Overdue</p>
+        </motion.div>
+        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }}>
+          <div className="fn-card text-center">
+            <p className="text-[28px] font-semibold text-foreground">{newThisWeek.length}</p>
+            <p className="text-[10px] text-muted-foreground uppercase tracking-wide-label mt-0.5">This week</p>
+          </div>
+        </motion.div>
+        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15 }}>
+          <div className="fn-card text-center">
+            <p className="text-[28px] font-semibold text-foreground">{leads.length}</p>
+            <p className="text-[10px] text-muted-foreground uppercase tracking-wide-label mt-0.5">Total</p>
+          </div>
+        </motion.div>
+      </div>
+
+      {pendingSyncCount > 0 && (
+        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }}
+          className="fn-card flex items-center justify-between gap-3 mb-4"
+          style={{ borderLeft: '3px solid hsl(38 92% 50% / 0.4)', boxShadow: '0 0 14px hsl(38 92% 50% / 0.06)' }}>
+          <div className="flex items-center gap-2 min-w-0">
+            <RefreshCw className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+            <span className="text-[13px] text-muted-foreground">{pendingSyncCount} leads pending sync</span>
+          </div>
+          <button className="fn-btn-ghost text-xs px-2.5 py-1.5 shrink-0">Retry</button>
+        </motion.div>
+      )}
+
+      {!activeEvent && (
+        <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }} className="mb-5">
+          {showEventPrompt ? (
+            <div className="fn-card space-y-3">
+              <p className="text-sm font-medium text-foreground">What event are you at?</p>
+              <input value={eventInput} onChange={e => setEventInput(e.target.value)} placeholder="e.g. SaaStock 2026" className="fn-input" autoFocus onKeyDown={e => e.key === 'Enter' && handleStartEvent()} />
+              <div className="flex gap-2">
+                <button onClick={handleStartEvent} className="fn-btn-primary flex-1 py-2.5 text-sm">Start Event Mode</button>
+                <button onClick={() => setShowEventPrompt(false)} className="fn-btn-ghost flex-1">Cancel</button>
+              </div>
+            </div>
+          ) : (
+            <button onClick={() => setShowEventPrompt(true)} className="w-full fn-card flex items-center gap-3 hover:border-[hsl(0_0%_24%)] transition-colors text-left">
+              <div className="w-10 h-10 rounded-lg flex items-center justify-center" style={{ background: 'hsl(0 0% 16%)' }}>
+                <Zap className="w-5 h-5 text-foreground" />
+              </div>
+              <div>
+                <p className="text-sm font-semibold text-foreground">Going to an event?</p>
+                <p className="text-[13px] text-muted-foreground">Start Event Mode →</p>
+              </div>
+            </button>
+          )}
+        </motion.div>
+      )}
+
+      <div className="mb-4 mt-6">
+        <h2 className="text-[11px] font-semibold uppercase tracking-wide-label text-muted-foreground mb-3">Today's Focus</h2>
+        {leads.length === 0 ? (
+          <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 }}
+            className="fn-card py-6 px-5"
+            style={{ borderLeft: '2px solid hsl(270 60% 50% / 0.4)', boxShadow: '0 0 20px hsl(270 60% 50% / 0.06)' }}>
+            <p className="text-[15px] font-semibold text-foreground mb-3">Imagine this…</p>
+            <p className="text-[13px] text-muted-foreground leading-relaxed mb-4">You're at SaaStr. You just had a killer conversation with a VP of Sales who's ready to buy. You pull out your phone, tap record for 20 seconds, and walk away.</p>
+            <p className="text-[13px] text-foreground leading-relaxed mb-4">FieldNote scores the lead, drafts your follow-up email, and queues it for your CRM — all before your next conversation starts.</p>
+            <p className="text-[12px] text-muted-foreground mb-5">Try it now — capture your first lead in under 30 seconds.</p>
+            <button onClick={() => navigate('/capture')} className="fn-btn-primary max-w-xs mx-auto flex items-center justify-center gap-2">
+              <Plus className="w-4 h-4" /> Capture your first lead
+            </button>
+          </motion.div>
+        ) : focusLeads.length === 0 ? (
+          <div className="fn-card text-center py-8">
+            <p className="text-[15px] font-medium text-foreground mb-1">All caught up 🎉</p>
+            <p className="text-[13px] text-muted-foreground">No overdue or pending follow-ups. Nice work.</p>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {focusLeads.map((lead, i) => {
+              const fuStatus = getLeadFuStatus(lead.id);
+              return (
+                <motion.div key={lead.id} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 + i * 0.04 }}
+                  className="fn-card flex items-center justify-between gap-3">
+                  <div className="flex-1 min-w-0 cursor-pointer" onClick={() => navigate(`/lead/${lead.id}`)}>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-[16px] font-semibold text-foreground truncate">{lead.name}</h3>
+                      <ScoreBadge level={lead.scoreLevel} />
+                    </div>
+                    <p className="text-[13px] text-muted-foreground truncate">{lead.company}</p>
+                    {fuStatus.urgency !== 'none' && (
+                      <p className={`text-[11px] mt-0.5 font-medium ${fuStatus.urgency === 'overdue' ? 'text-destructive' : 'text-foreground'}`}>
+                        {fuStatus.urgency === 'overdue' ? <AlertTriangle className="w-3 h-3 inline mr-1" /> : <Clock className="w-3 h-3 inline mr-1" />}
+                        {fuStatus.label}
+                      </p>
+                    )}
+                  </div>
+                  {fuStatus.urgency !== 'none' && (
+                    <button onClick={() => handleMarkDone(lead)} className="fn-btn-ghost text-xs px-3 py-2 shrink-0">Done</button>
+                  )}
+                </motion.div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {momentum.total > 0 && (
+        <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.4 }} className="flex items-center gap-1.5 mt-2 mb-2">
+          {momentum.followedUp === momentum.total && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'hsl(0 0% 67%)' }} />}
+          <p className="text-[12px]" style={{ color: momentum.followedUp === momentum.total ? 'hsl(0 0% 67%)' : 'hsl(0 0% 40%)' }}>
+            You followed up {momentum.followedUp} of {momentum.total} leads this week
+          </p>
+        </motion.div>
+      )}
+
+      {leads.length > 0 && (
+        <button onClick={() => navigate('/capture')} className="w-full fn-btn-ghost flex items-center justify-center gap-2 mt-4">
+          <Plus className="w-4 h-4" /> Add new lead
+        </button>
+      )}
+    </div>
+  );
+}
